@@ -13,6 +13,7 @@ import respx
 
 from woo_ebay_sync.clients.ebay import (
     EbayClient,
+    EbayOutOfStockControlError,
     build_ebay_oauth_authorize_url,
     compute_ebay_challenge_response,
     exchange_authorization_code,
@@ -312,3 +313,63 @@ async def test_ebay_oauth_helper_and_placeholder_validation() -> None:
             ru_name="YourApp_RuName",
         )
         assert tokens["refresh_token"] == "rt-18months"
+
+
+@pytest.mark.asyncio
+async def test_ebay_trading_skuless_variation_uses_revise_fixed_price_and_detects_oos_control() -> None:
+    settings = Settings(
+        ebay_environment="sandbox",
+        ebay_api_mode="trading",
+        ebay_access_token="test-token",
+    )
+    revise_fixed_ok = """<?xml version="1.0" encoding="utf-8"?>
+<ReviseFixedPriceItemResponse xmlns="urn:ebay:apis:eBLBaseComponents">
+  <Ack>Success</Ack>
+</ReviseFixedPriceItemResponse>"""
+    revise_oos_err = """<?xml version="1.0" encoding="utf-8"?>
+<ReviseInventoryStatusResponse xmlns="urn:ebay:apis:eBLBaseComponents">
+  <Ack>Failure</Ack>
+  <Errors>
+    <LongMessage>At least one of the variations associated with this listing must have a quantity greater than 0.</LongMessage>
+  </Errors>
+</ReviseInventoryStatusResponse>"""
+
+    captured_calls: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        call_name = request.headers.get("X-EBAY-API-CALL-NAME", "")
+        body = request.content.decode("utf-8")
+        captured_calls.append((call_name, body))
+        if call_name == "ReviseFixedPriceItem":
+            return httpx.Response(200, text=revise_fixed_ok)
+        if call_name == "ReviseInventoryStatus":
+            return httpx.Response(200, text=revise_oos_err)
+        return httpx.Response(400)
+
+    with respx.mock:
+        respx.post("https://api.sandbox.ebay.com/ws/api.dll").mock(side_effect=handler)
+        async with EbayClient(settings) as client:
+            # 1. SKU-less multi-variation item routes to ReviseFixedPriceItem with VariationSpecifics
+            await client.update_inventory(
+                ebay_item_id="200000000099",
+                sku="EBAY-200000000099-ABE232C1",
+                quantity=10,
+                api_source=EbayApiSource.TRADING,
+                variation_attributes={"Size": "20 Pounds Large"},
+                variation_price=Decimal("81.99"),
+                is_variation=True,
+            )
+            assert captured_calls[0][0] == "ReviseFixedPriceItem"
+            assert "<Name>Size</Name><Value>20 Pounds Large</Value>" in captured_calls[0][1]
+            assert "<StartPrice>81.99</StartPrice>" in captured_calls[0][1]
+            assert "<Quantity>10</Quantity>" in captured_calls[0][1]
+
+            # 2. Out-of-Stock Control rejection raises typed EbayOutOfStockControlError
+            with pytest.raises(EbayOutOfStockControlError):
+                await client.update_inventory(
+                    ebay_item_id="200000000099",
+                    sku="SKU-VAR-1",
+                    quantity=0,
+                    api_source=EbayApiSource.TRADING,
+                    is_variation=True,
+                )

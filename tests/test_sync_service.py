@@ -9,12 +9,14 @@ from typing import Any
 
 import pytest
 
+from woo_ebay_sync.clients.ebay import EbayOutOfStockControlError
 from woo_ebay_sync.config import Settings
 from woo_ebay_sync.engine.sync_service import SyncService
 from woo_ebay_sync.models import (
     EbayApiSource,
     EbayListing,
     EbayVariation,
+    ProductKind,
     ProductMapping,
     WooProduct,
 )
@@ -91,6 +93,7 @@ class FakeEbayClient:
         self.listings = list(listings or [])
         self.stock_updates: list[tuple[str, str, int]] = []
         self.full_catalog_calls = 0
+        self.raise_oos_control_for_skus: set[str] = set()
 
     async def fetch_active_listings(self) -> list[EbayListing]:
         self.full_catalog_calls += 1
@@ -119,7 +122,14 @@ class FakeEbayClient:
         quantity: int,
         api_source: EbayApiSource,
         offer_id: str | None = None,
+        variation_attributes: dict[str, str] | None = None,
+        variation_price: Decimal | None = None,
+        is_variation: bool = False,
     ) -> None:
+        if sku in self.raise_oos_control_for_skus and quantity == 0:
+            raise EbayOutOfStockControlError(
+                "At least one of the variations associated with this listing must have a quantity greater than 0."
+            )
         self.stock_updates.append((ebay_item_id, sku, quantity))
 
 
@@ -450,3 +460,72 @@ async def test_max_products_created_per_run_batches_cleanly(tmp_path: Path) -> N
     assert s2.status == "completed"
     assert s2.products_created_in_woo == 1
     assert len(woo.created_products) == 2
+
+
+@pytest.mark.asyncio
+async def test_reconcile_handles_ebay_oos_control_as_conflict_without_failing_run(
+    tmp_path: Path,
+) -> None:
+    settings = Settings(dry_run=False, database_path=tmp_path / "oos.db")
+    store = StateStore(settings.database_path)
+    store.upsert_mapping(
+        ProductMapping(
+            sku="VAR-LAST-1",
+            woo_product_id=501,
+            woo_variation_id=5011,
+            ebay_item_id="EB-OOS-1",
+            ebay_sku="VAR-LAST-1",
+            product_kind=ProductKind.VARIATION,
+            last_synced_qty=2,
+            last_woo_qty=2,
+            last_ebay_qty=2,
+        )
+    )
+    woo = FakeWooClient(
+        [
+            WooProduct(
+                woo_product_id=501,
+                woo_variation_id=5011,
+                sku="VAR-LAST-1",
+                name="Bulk Pack - 4 lb",
+                product_type=ProductKind.VARIATION,
+                stock_quantity=0,
+                ebay_item_id="EB-OOS-1",
+                ebay_sku="VAR-LAST-1",
+            )
+        ]
+    )
+    ebay = FakeEbayClient(
+        [
+            EbayListing(
+                ebay_item_id="EB-OOS-1",
+                sku="EBAY-EB-OOS-1",
+                title="Bulk Pack",
+                price=Decimal("25.00"),
+                quantity=2,
+                variations=[
+                    EbayVariation(
+                        sku="VAR-LAST-1",
+                        ebay_item_id="EB-OOS-1",
+                        price=Decimal("25.00"),
+                        quantity=2,
+                        attributes={"Size": "4 lb"},
+                    )
+                ],
+            )
+        ]
+    )
+    ebay.raise_oos_control_for_skus.add("VAR-LAST-1")
+    service = SyncService(settings, store, woo, ebay)  # type: ignore[arg-type]
+
+    summary = await service.run_sync(mode="inventory", dry_run=False)
+    assert summary.status == "completed"
+    assert summary.errors == []
+    assert summary.conflicts_logged == 1
+    assert summary.ebay_stock_updates == 0
+
+    # Mapping preserves truthful live eBay quantity (2) rather than overwriting with rejected 0
+    mapping = store.get_mapping_by_sku("VAR-LAST-1")
+    assert mapping is not None
+    assert mapping.last_ebay_qty == 2
+    assert mapping.last_synced_qty == 2

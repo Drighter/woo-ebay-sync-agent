@@ -27,14 +27,14 @@ Provide a reliable, open-source, **$0/month free-tier** Python synchronization a
 ### v1.0 — Core Bidirectional Sync Agent & $0/Month Free-Tier Architecture
 - [x] Pluggable $0/month state backends (`StateStoreProtocol`): embedded SQLite WAL (`STATE_BACKEND=sqlite`) and Google Cloud Firestore Always Free (`STATE_BACKEND=firestore`) with atomic idempotency tracking
 - [x] Async WooCommerce REST API v3 client (paginated catalog fetch across all statuses, concurrent variation fetching, targeted single-SKU lookup, category auto-resolution, stock updates, Base64 HMAC-SHA256 webhook verification)
-- [x] Async eBay API client (OAuth 2.0 refresh token management, `ebay-auth` interactive OAuth CLI helper, Trading API XML with bounded `asyncio.Semaphore` concurrency + Sell Inventory API REST `hybrid` mode, SHA-256 notification challenge verification)
+- [x] Async eBay API client (OAuth 2.0 refresh token management, `ebay-auth` interactive OAuth CLI helper, Trading API XML with bounded `asyncio.Semaphore` concurrency, `ReviseFixedPriceItem` fallback for SKU-less variations, Out-of-Stock Control conflict handling + Sell Inventory API REST `hybrid` mode, SHA-256 notification challenge verification)
 - [x] Three-way bidirectional delta inventory reconciliation engine (`compute_inventory_decision`) supporting `min | max | ebay | woo` initial conflict strategies, concurrent-sales delta combination, restock conflict detection, and webhook echo suppression
 - [x] Size-aware Duplicate Guard (`engine/dedup.py`) holding likely duplicate eBay listings while keeping explicit size qualifiers (`XS`, `SMALL`, `MEDIUM`, `LARGE`, `XL`) separate
 - [x] SKU-less CSV Mapping Importer (`engine/mapping_import.py`, `woo-ebay-sync import-mappings`) supporting 1:1 links between individual WooCommerce variations and standalone simple eBay listings
 - [x] Missing product creator translating both simple and multi-variation eBay listings into WooCommerce `draft` products with images, prices, descriptions, categories, `_ebay_item_id` / `_ebay_sku` meta, and configurable per-run batch capping (`MAX_PRODUCTS_CREATED_PER_RUN`) for safe initial backfills
 - [x] FastAPI webhook & operations server (`/webhooks/woocommerce/order`, `/webhooks/woocommerce/product`, `/webhooks/ebay/notifications`, `/health`, `/status`, `/sync/trigger`, `/sync/sku`) + toggleable in-process scheduler (`ENABLE_SCHEDULER=false` for Cloud Run scale-to-zero)
 - [x] Full CLI (`woo-ebay-sync serve`, `sync`, `sync-sku`, `import-mappings`, `ebay-auth`, `status`, `verify-config`, `init-db`)
-- [x] Automated test suite (`30` pytest unit & integration tests, Ruff static analysis, GitHub Actions CI)
+- [x] Automated test suite (`32` pytest unit & integration tests, Ruff static analysis, GitHub Actions CI)
 - [x] Slim Docker / Cloud Run packaging (`Dockerfile` with optional `INSTALL_EXTRAS=gcp`, `.dockerignore`, `docker-compose.yml`)
 - [x] Complete documentation suite (`README.md`, `docs/architecture.md`, `docs/api.md`, `docs/database.md`, `docs/deployment.md`, `docs/testing.md`, `SECURITY.md`, `CONTRIBUTING.md`)
 

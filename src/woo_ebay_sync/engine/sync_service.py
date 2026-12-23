@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import uuid
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Any, Literal
 
 import structlog
 
-from woo_ebay_sync.clients.ebay import EbayClient
+from woo_ebay_sync.clients.ebay import EbayClient, EbayOutOfStockControlError
 from woo_ebay_sync.clients.woocommerce import WooCommerceClient
 from woo_ebay_sync.config import Settings
 from woo_ebay_sync.engine.catalog import (
@@ -621,7 +622,19 @@ class SyncService:
         now = datetime.now(UTC)
 
         # Build flat list of stock-bearing units from eBay
-        units: list[tuple[str, str, str | None, EbayApiSource, int, ProductKind, WooProduct | None]] = []
+        units: list[
+            tuple[
+                str,
+                str,
+                str | None,
+                EbayApiSource,
+                int,
+                ProductKind,
+                WooProduct | None,
+                dict[str, str] | None,
+                Decimal | None,
+            ]
+        ] = []
         for listing in ebay_listings:
             if not listing.is_variable:
                 woo_match = self._find_woo_match_for_simple(
@@ -636,6 +649,8 @@ class SyncService:
                         listing.quantity,
                         ProductKind.SIMPLE,
                         woo_match,
+                        None,
+                        listing.price,
                     )
                 )
             else:
@@ -652,10 +667,22 @@ class SyncService:
                             var.quantity,
                             ProductKind.VARIATION,
                             woo_match,
+                            var.attributes,
+                            var.price,
                         )
                     )
 
-        for sku, ebay_item_id, offer_id, api_source, ebay_qty, kind, woo_match in units:
+        for (
+            sku,
+            ebay_item_id,
+            offer_id,
+            api_source,
+            ebay_qty,
+            kind,
+            woo_match,
+            var_attrs,
+            var_price,
+        ) in units:
             if woo_match is None:
                 continue
             try:
@@ -719,16 +746,53 @@ class SyncService:
                     pushed_woo_at = now
                     summary.woo_stock_updates += 1
 
+                ebay_oos_blocked = False
                 if decision.update_ebay:
-                    await self.ebay.update_inventory(
-                        ebay_item_id=ebay_item_id,
-                        sku=sku,
-                        quantity=decision.target_qty,
-                        api_source=api_source,
-                        offer_id=offer_id,
-                    )
-                    pushed_ebay_at = now
-                    summary.ebay_stock_updates += 1
+                    try:
+                        await self.ebay.update_inventory(
+                            ebay_item_id=ebay_item_id,
+                            sku=sku,
+                            quantity=decision.target_qty,
+                            api_source=api_source,
+                            offer_id=offer_id,
+                            variation_attributes=var_attrs,
+                            variation_price=var_price,
+                            is_variation=(kind == ProductKind.VARIATION),
+                        )
+                        pushed_ebay_at = now
+                        summary.ebay_stock_updates += 1
+                    except EbayOutOfStockControlError as exc:
+                        ebay_oos_blocked = True
+                        summary.conflicts_logged += 1
+                        logger.warning(
+                            "ebay_out_of_stock_control_required",
+                            sku=sku,
+                            ebay_item_id=ebay_item_id,
+                            requested_qty=decision.target_qty,
+                            current_ebay_qty=ebay_qty,
+                            error=str(exc),
+                        )
+                        self.store.record_event(
+                            SyncEventRecord(
+                                idempotency_key=f"oos_control:{summary.run_id}:{sku}",
+                                source="reconciler",
+                                event_type="ebay_out_of_stock_control_required",
+                                sku=sku,
+                                before_qty=ebay_qty,
+                                after_qty=ebay_qty,
+                                status="conflict",
+                                details={
+                                    "ebay_item_id": ebay_item_id,
+                                    "requested_qty": decision.target_qty,
+                                    "current_ebay_qty": ebay_qty,
+                                    "reason": str(exc),
+                                },
+                            )
+                        )
+
+                final_ebay_qty = ebay_qty if ebay_oos_blocked else decision.target_qty
+                final_woo_qty = decision.target_qty if decision.update_woo else woo_match.stock_quantity
+                final_synced_qty = final_ebay_qty if ebay_oos_blocked else decision.target_qty
 
                 self.store.upsert_mapping(
                     ProductMapping(
@@ -740,9 +804,9 @@ class SyncService:
                         ebay_offer_id=offer_id,
                         ebay_api_source=api_source,
                         product_kind=kind,
-                        last_synced_qty=decision.target_qty,
-                        last_woo_qty=decision.target_qty,
-                        last_ebay_qty=decision.target_qty,
+                        last_synced_qty=final_synced_qty,
+                        last_woo_qty=final_woo_qty,
+                        last_ebay_qty=final_ebay_qty,
                         last_synced_at=now,
                         last_pushed_to_woo_at=pushed_woo_at,
                         last_pushed_to_ebay_at=pushed_ebay_at,
@@ -866,16 +930,41 @@ class SyncService:
             )
             pushed_woo_at = now
 
+        ebay_oos_blocked = False
         if decision.update_ebay:
-            await self.ebay.update_inventory(
-                ebay_item_id=final_ebay_item_id,
-                sku=mapping.ebay_sku if mapping else sku,
-                quantity=decision.target_qty,
-                api_source=api_source,
-                offer_id=offer_id or (mapping.ebay_offer_id if mapping else None),
-            )
-            pushed_ebay_at = now
+            try:
+                await self.ebay.update_inventory(
+                    ebay_item_id=final_ebay_item_id,
+                    sku=mapping.ebay_sku if mapping else sku,
+                    quantity=decision.target_qty,
+                    api_source=api_source,
+                    offer_id=offer_id or (mapping.ebay_offer_id if mapping else None),
+                    is_variation=woo_item.is_variation,
+                )
+                pushed_ebay_at = now
+            except EbayOutOfStockControlError as exc:
+                ebay_oos_blocked = True
+                logger.warning(
+                    "ebay_out_of_stock_control_required",
+                    sku=sku,
+                    ebay_item_id=final_ebay_item_id,
+                    requested_qty=decision.target_qty,
+                    error=str(exc),
+                )
+                self.store.record_event(
+                    SyncEventRecord(
+                        idempotency_key=f"oos_control:{source}:{sku}:{now.isoformat()}",
+                        source=source,
+                        event_type="ebay_out_of_stock_control_required",
+                        sku=sku,
+                        before_qty=ebay_qty,
+                        after_qty=ebay_qty,
+                        status="conflict",
+                        details={"ebay_item_id": final_ebay_item_id, "reason": str(exc)},
+                    )
+                )
 
+        final_qty = ebay_qty if ebay_oos_blocked else decision.target_qty
         self.store.upsert_mapping(
             ProductMapping(
                 sku=sku,
@@ -888,9 +977,9 @@ class SyncService:
                 product_kind=(
                     ProductKind.VARIATION if woo_item.is_variation else ProductKind.SIMPLE
                 ),
-                last_synced_qty=decision.target_qty,
-                last_woo_qty=decision.target_qty,
-                last_ebay_qty=decision.target_qty,
+                last_synced_qty=final_qty,
+                last_woo_qty=decision.target_qty if decision.update_woo else woo_item.stock_quantity,
+                last_ebay_qty=final_qty,
                 last_synced_at=now,
                 last_pushed_to_woo_at=pushed_woo_at,
                 last_pushed_to_ebay_at=pushed_ebay_at,
@@ -983,19 +1072,41 @@ class SyncService:
                 target_qty = max(0, before_qty + delta)
 
                 if not effective_dry_run:
-                    await self.ebay.update_inventory(
-                        ebay_item_id=mapping.ebay_item_id,
-                        sku=mapping.ebay_sku,
-                        quantity=target_qty,
-                        api_source=mapping.ebay_api_source,
-                        offer_id=mapping.ebay_offer_id,
-                    )
-                    mapping.last_synced_qty = target_qty
-                    mapping.last_woo_qty = target_qty
-                    mapping.last_ebay_qty = target_qty
-                    mapping.last_synced_at = now
-                    mapping.last_pushed_to_ebay_at = now
-                    self.store.upsert_mapping(mapping)
+                    try:
+                        await self.ebay.update_inventory(
+                            ebay_item_id=mapping.ebay_item_id,
+                            sku=mapping.ebay_sku,
+                            quantity=target_qty,
+                            api_source=mapping.ebay_api_source,
+                            offer_id=mapping.ebay_offer_id,
+                            is_variation=(mapping.product_kind == ProductKind.VARIATION),
+                        )
+                        mapping.last_synced_qty = target_qty
+                        mapping.last_woo_qty = target_qty
+                        mapping.last_ebay_qty = target_qty
+                        mapping.last_synced_at = now
+                        mapping.last_pushed_to_ebay_at = now
+                        self.store.upsert_mapping(mapping)
+                    except EbayOutOfStockControlError as exc:
+                        logger.warning(
+                            "ebay_out_of_stock_control_required",
+                            sku=mapping.sku,
+                            ebay_item_id=mapping.ebay_item_id,
+                            requested_qty=target_qty,
+                            error=str(exc),
+                        )
+                        self.store.record_event(
+                            SyncEventRecord(
+                                idempotency_key=f"oos_control:woo_order:{order_id}:{mapping.sku}",
+                                source="woo_webhook",
+                                event_type="ebay_out_of_stock_control_required",
+                                sku=mapping.sku,
+                                before_qty=before_qty,
+                                after_qty=before_qty,
+                                status="conflict",
+                                details={"ebay_item_id": mapping.ebay_item_id, "reason": str(exc)},
+                            )
+                        )
 
                 applied.append(
                     {
@@ -1060,13 +1171,40 @@ class SyncService:
             now = datetime.now(UTC)
 
             if not effective_dry_run:
-                await self.ebay.update_inventory(
-                    ebay_item_id=mapping.ebay_item_id,
-                    sku=mapping.ebay_sku,
-                    quantity=new_qty,
-                    api_source=mapping.ebay_api_source,
-                    offer_id=mapping.ebay_offer_id,
-                )
+                try:
+                    await self.ebay.update_inventory(
+                        ebay_item_id=mapping.ebay_item_id,
+                        sku=mapping.ebay_sku,
+                        quantity=new_qty,
+                        api_source=mapping.ebay_api_source,
+                        offer_id=mapping.ebay_offer_id,
+                        is_variation=(mapping.product_kind == ProductKind.VARIATION),
+                    )
+                except EbayOutOfStockControlError as exc:
+                    logger.warning(
+                        "ebay_out_of_stock_control_required",
+                        sku=mapping.sku,
+                        ebay_item_id=mapping.ebay_item_id,
+                        requested_qty=new_qty,
+                        error=str(exc),
+                    )
+                    self.store.record_event(
+                        SyncEventRecord(
+                            idempotency_key=f"oos_control:woo_product:{mapping.sku}:{now.isoformat()}",
+                            source="woo_webhook",
+                            event_type="ebay_out_of_stock_control_required",
+                            sku=mapping.sku,
+                            before_qty=before_qty,
+                            after_qty=before_qty,
+                            status="conflict",
+                            details={"ebay_item_id": mapping.ebay_item_id, "reason": str(exc)},
+                        )
+                    )
+                    return {
+                        "status": "conflict",
+                        "reason": "ebay_out_of_stock_control_required",
+                        "sku": mapping.sku,
+                    }
                 mapping.last_synced_qty = new_qty
                 mapping.last_woo_qty = new_qty
                 mapping.last_ebay_qty = new_qty

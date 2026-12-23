@@ -118,6 +118,10 @@ class EbayAPIError(RuntimeError):
     """Raised on non-retryable eBay API failures."""
 
 
+class EbayOutOfStockControlError(EbayAPIError):
+    """Raised when eBay refuses to set a multi-variation listing's last active variation to 0."""
+
+
 def compute_ebay_challenge_response(
     challenge_code: str,
     verification_token: str,
@@ -327,7 +331,14 @@ class EbayClient:
                 for err in root.findall("e:Errors", ns)
             ]
             if ack == "Failure":
-                raise EbayAPIError(f"eBay Trading {call_name} failed: {'; '.join(errors)}")
+                error_msg = f"eBay Trading {call_name} failed: {'; '.join(errors)}"
+                if any(
+                    "at least one of the variations associated with this listing must have a quantity greater than 0"
+                    in err_text.lower()
+                    for err_text in errors
+                ):
+                    raise EbayOutOfStockControlError(error_msg)
+                raise EbayAPIError(error_msg)
             logger.warning("ebay_trading_partial_failure", call=call_name, errors=errors)
         return root
 
@@ -735,6 +746,9 @@ class EbayClient:
         quantity: int,
         api_source: EbayApiSource,
         offer_id: str | None = None,
+        variation_attributes: dict[str, str] | None = None,
+        variation_price: Decimal | None = None,
+        is_variation: bool = False,
     ) -> None:
         """Update available stock quantity on eBay using the listing's owning API."""
         safe_qty = max(0, int(quantity))
@@ -775,8 +789,60 @@ class EbayClient:
             logger.info("ebay_inventory_api_stock_updated", sku=sku, quantity=safe_qty)
             return
 
+        # Multi-SKU Trading API variations without a real eBay Custom Label SKU cannot use
+        # ReviseInventoryStatus; fall back to ReviseFixedPriceItem keyed by VariationSpecifics.
+        has_synthetic_sku = not sku or sku.startswith("EBAY-")
+        if (is_variation or variation_attributes) and has_synthetic_sku:
+            attrs = dict(variation_attributes) if variation_attributes else None
+            price = variation_price
+            if not attrs:
+                listing = await self._get_trading_item(ebay_item_id)
+                if listing is not None:
+                    for var in listing.variations:
+                        if var.sku.lower() == sku.lower():
+                            attrs = dict(var.attributes)
+                            if price is None:
+                                price = var.price
+                            break
+            if attrs:
+                nvl_xml = "\n".join(
+                    f"          <NameValueList>"
+                    f"<Name>{_xml_escape(k)}</Name>"
+                    f"<Value>{_xml_escape(v)}</Value>"
+                    f"</NameValueList>"
+                    for k, v in attrs.items()
+                )
+                price_xml = (
+                    f"        <StartPrice>{price:.2f}</StartPrice>\n"
+                    if price is not None and price > 0
+                    else ""
+                )
+                revise_xml = f"""<?xml version="1.0" encoding="utf-8"?>
+<ReviseFixedPriceItemRequest xmlns="{EBAY_XML_NS}">
+  <Item>
+    <ItemID>{_xml_escape(ebay_item_id)}</ItemID>
+    <Variations>
+      <Variation>
+{price_xml}        <Quantity>{safe_qty}</Quantity>
+        <VariationSpecifics>
+{nvl_xml}
+        </VariationSpecifics>
+      </Variation>
+    </Variations>
+  </Item>
+</ReviseFixedPriceItemRequest>"""
+                await self._trading_request("ReviseFixedPriceItem", revise_xml)
+                logger.info(
+                    "ebay_trading_api_variation_stock_updated",
+                    ebay_item_id=ebay_item_id,
+                    sku=sku,
+                    attributes=attrs,
+                    quantity=safe_qty,
+                )
+                return
+
         # Trading API ReviseInventoryStatus
-        sku_xml = f"<SKU>{_xml_escape(sku)}</SKU>" if sku and not sku.startswith("EBAY-") else ""
+        sku_xml = f"<SKU>{_xml_escape(sku)}</SKU>" if not has_synthetic_sku else ""
         req_xml = f"""<?xml version="1.0" encoding="utf-8"?>
 <ReviseInventoryStatusRequest xmlns="{EBAY_XML_NS}">
   <InventoryStatus>
