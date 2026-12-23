@@ -252,8 +252,16 @@ class SyncService:
         dry_run: bool,
     ) -> None:
         now = datetime.now(UTC)
+        create_limit = self.settings.max_products_created_per_run
 
         for listing in ebay_listings:
+            if create_limit > 0 and summary.products_created_in_woo >= create_limit:
+                logger.info(
+                    "catalog_sync_batch_cap_reached",
+                    limit=create_limit,
+                    created=summary.products_created_in_woo,
+                )
+                break
             try:
                 if not listing.is_variable:
                     matched = self._find_woo_match_for_simple(

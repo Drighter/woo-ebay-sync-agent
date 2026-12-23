@@ -396,3 +396,57 @@ async def test_targeted_sku_sync_on_unmapped_sale_avoids_full_catalog_scan(tmp_p
     mapping = store.get_mapping_by_sku("ITEM-PACK-XL")
     assert mapping is not None
     assert mapping.last_synced_qty == 7
+
+
+@pytest.mark.asyncio
+async def test_max_products_created_per_run_batches_cleanly(tmp_path: Path) -> None:
+    settings = Settings(
+        dry_run=False,
+        enable_duplicate_guard=False,
+        max_products_created_per_run=1,
+        database_path=tmp_path / "batch.db",
+    )
+    store = StateStore(settings.database_path)
+    woo = FakeWooClient([])
+    ebay = FakeEbayClient(
+        [
+            EbayListing(
+                ebay_item_id="EB-B1",
+                sku="KP-BATCH-1",
+                title="First Missing Product",
+                price=Decimal("10.00"),
+                quantity=5,
+            ),
+            EbayListing(
+                ebay_item_id="EB-B2",
+                sku="KP-BATCH-2",
+                title="Second Missing Product",
+                price=Decimal("15.00"),
+                quantity=3,
+            ),
+        ]
+    )
+    service = SyncService(settings, store, woo, ebay)  # type: ignore[arg-type]
+
+    # Run 1 creates only 1 product and completes cleanly
+    s1 = await service.run_sync(mode="full", dry_run=False)
+    assert s1.status == "completed"
+    assert s1.products_created_in_woo == 1
+    assert len(woo.created_products) == 1
+
+    # Add first created product to FakeWooClient catalog (simulating Woo persistence)
+    woo.products.append(
+        WooProduct(
+            woo_product_id=woo.created_products[0]["id"],
+            sku="KP-BATCH-1",
+            name="First Missing Product",
+            stock_quantity=5,
+            ebay_item_id="EB-B1",
+        )
+    )
+
+    # Run 2 picks up the 2nd product and completes cleanly
+    s2 = await service.run_sync(mode="full", dry_run=False)
+    assert s2.status == "completed"
+    assert s2.products_created_in_woo == 1
+    assert len(woo.created_products) == 2

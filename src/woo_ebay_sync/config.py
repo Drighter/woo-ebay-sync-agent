@@ -57,6 +57,11 @@ class Settings(BaseSettings):
         description="Hold likely duplicate eBay listings for review instead of creating duplicate Woo drafts",
     )
     duplicate_guard_threshold: float = Field(default=0.58, ge=0.0, le=1.0)
+    max_products_created_per_run: int = Field(
+        default=0,
+        ge=0,
+        description="Max new WooCommerce draft products created per sync run (0 = unlimited; use e.g. 25 on Cloud Run)",
+    )
 
     # --- HTTP Server & Security ---
     host: str = Field(default="0.0.0.0")
