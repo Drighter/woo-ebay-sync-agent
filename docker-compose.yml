@@ -1,0 +1,17 @@
+services:
+  woo-ebay-sync:
+    build: .
+    container_name: woo-ebay-sync-agent
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      HOST: 0.0.0.0
+      PORT: 8080
+      DATA_DIR: /app/data
+      DATABASE_PATH: /app/data/sync_state.db
+      LOG_FORMAT: json
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./data:/app/data
