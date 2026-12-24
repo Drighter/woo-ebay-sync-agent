@@ -79,6 +79,7 @@ class Settings(BaseSettings):
     woo_webhook_secret: str = Field(default="")
     woo_timeout_seconds: float = Field(default=60.0, gt=0)
     woo_per_page: int = Field(default=100, ge=1, le=100)
+    woo_concurrency: int = Field(default=2, ge=1, le=10)
 
     # --- eBay ---
     ebay_environment: Literal["production", "sandbox"] = Field(default="production")

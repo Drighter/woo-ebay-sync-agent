@@ -118,6 +118,10 @@ class EbayAPIError(RuntimeError):
     """Raised on non-retryable eBay API failures."""
 
 
+class EbayAuthError(EbayAPIError):
+    """Raised on invalid/revoked eBay OAuth credentials; trips circuit breaker to avoid lockouts."""
+
+
 class EbayOutOfStockControlError(EbayAPIError):
     """Raised when eBay refuses to set a multi-variation listing's last active variation to 0."""
 
@@ -193,6 +197,7 @@ class EbayClient:
         )
         self._cached_access_token: str | None = settings.ebay_access_token or None
         self._token_expires_at: float = float("inf") if settings.ebay_access_token else 0.0
+        self._auth_blocked_reason: str | None = None
 
     async def aclose(self) -> None:
         if self._owns_client:
@@ -209,6 +214,11 @@ class EbayClient:
     # ------------------------------------------------------------------
     async def get_access_token(self, *, force_refresh: bool = False) -> str:
         """Return a valid eBay OAuth user access token, refreshing when needed."""
+        if self._auth_blocked_reason is not None:
+            raise EbayAuthError(
+                f"eBay OAuth circuit breaker open (avoiding account lockout): {self._auth_blocked_reason}"
+            )
+
         now = time.monotonic()
         if (
             not force_refresh
@@ -242,6 +252,22 @@ class EbayClient:
                 "refresh_token": self.settings.ebay_refresh_token,
             },
         )
+        if response.status_code in (400, 401, 403):
+            body_preview = response.text[:400]
+            if (
+                response.status_code in (401, 403)
+                or "invalid_grant" in body_preview.lower()
+                or "invalid_client" in body_preview.lower()
+            ):
+                self._auth_blocked_reason = f"HTTP {response.status_code}: {body_preview}"
+                logger.error(
+                    "ebay_auth_circuit_breaker_tripped",
+                    status_code=response.status_code,
+                    detail=body_preview,
+                )
+                raise EbayAuthError(
+                    f"eBay OAuth token refresh failed ({response.status_code}): {body_preview}"
+                )
         if response.status_code >= 400:
             raise EbayAPIError(
                 f"eBay OAuth token refresh failed ({response.status_code}): {response.text[:400]}"

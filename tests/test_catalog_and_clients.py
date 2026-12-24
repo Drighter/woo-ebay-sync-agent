@@ -12,6 +12,7 @@ import pytest
 import respx
 
 from woo_ebay_sync.clients.ebay import (
+    EbayAuthError,
     EbayClient,
     EbayOutOfStockControlError,
     build_ebay_oauth_authorize_url,
@@ -20,7 +21,11 @@ from woo_ebay_sync.clients.ebay import (
     extract_oauth_code,
     generate_fallback_sku,
 )
-from woo_ebay_sync.clients.woocommerce import verify_woocommerce_webhook_signature
+from woo_ebay_sync.clients.woocommerce import (
+    WooAuthOrWafError,
+    WooCommerceClient,
+    verify_woocommerce_webhook_signature,
+)
 from woo_ebay_sync.config import Settings
 from woo_ebay_sync.engine.catalog import (
     build_simple_product_payload,
@@ -373,3 +378,45 @@ async def test_ebay_trading_skuless_variation_uses_revise_fixed_price_and_detect
                     api_source=EbayApiSource.TRADING,
                     is_variation=True,
                 )
+
+
+@pytest.mark.asyncio
+async def test_auth_and_waf_circuit_breakers_prevent_repeated_lockout_calls() -> None:
+    ebay_settings = Settings(
+        ebay_environment="sandbox",
+        ebay_client_id="cid-1",
+        ebay_client_secret="csec-1",
+        ebay_refresh_token="revoked-token",
+    )
+    woo_settings = Settings(
+        woo_store_url="https://your-store.example.com",
+        woo_consumer_key="ck_test",
+        woo_consumer_secret="cs_test",
+    )
+
+    with respx.mock:
+        ebay_token_route = respx.post("https://api.sandbox.ebay.com/identity/v1/oauth2/token").mock(
+            return_value=httpx.Response(
+                400,
+                json={"error": "invalid_grant", "error_description": "refresh token invalid"},
+            )
+        )
+        woo_products_route = respx.get("https://your-store.example.com/wp-json/wc/v3/products").mock(
+            return_value=httpx.Response(403, text="Attention Required! | Cloudflare")
+        )
+
+        # eBay: trips circuit breaker after 1 failed refresh; 2nd call makes ZERO HTTP requests
+        async with EbayClient(ebay_settings) as ebay_client:
+            with pytest.raises(EbayAuthError):
+                await ebay_client.get_access_token()
+            with pytest.raises(EbayAuthError):
+                await ebay_client.get_access_token()
+            assert ebay_token_route.call_count == 1
+
+        # WooCommerce: trips circuit breaker after 1 HTTP 403; 2nd call makes ZERO HTTP requests
+        async with WooCommerceClient(woo_settings) as woo_client:
+            with pytest.raises(WooAuthOrWafError):
+                await woo_client.list_all_products()
+            with pytest.raises(WooAuthOrWafError):
+                await woo_client.list_all_products()
+            assert woo_products_route.call_count == 1

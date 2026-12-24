@@ -29,6 +29,10 @@ class WooAPIError(RuntimeError):
     """Raised on non-retryable WooCommerce API failures."""
 
 
+class WooAuthOrWafError(WooAPIError):
+    """Raised on HTTP 401/403 (auth failure or WAF challenge); trips circuit breaker to avoid lockouts."""
+
+
 def verify_woocommerce_webhook_signature(
     payload: bytes, signature_header: str | None, secret: str
 ) -> bool:
@@ -69,6 +73,7 @@ class WooCommerceClient:
         self.settings = settings
         self.base_url = f"{settings.woo_store_url}/wp-json/wc/v3"
         self._owns_client = http_client is None
+        self._blocked_reason: str | None = None
         self._client = http_client or httpx.AsyncClient(
             base_url=self.base_url,
             auth=(settings.woo_consumer_key, settings.woo_consumer_secret),
@@ -100,6 +105,10 @@ class WooCommerceClient:
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
     ) -> tuple[Any, httpx.Headers]:
+        if self._blocked_reason is not None:
+            raise WooAuthOrWafError(
+                f"WooCommerce auth/WAF circuit breaker open (avoiding lockout): {self._blocked_reason}"
+            )
         response = await self._client.request(method, path, params=params, json=json_body)
         if response.status_code in RETRYABLE_STATUS_CODES:
             logger.warning(
@@ -109,6 +118,18 @@ class WooCommerceClient:
                 status_code=response.status_code,
             )
             raise WooTransientError(f"WooCommerce HTTP {response.status_code}: {response.text[:300]}")
+        if response.status_code in (401, 403):
+            preview = response.text[:500]
+            self._blocked_reason = f"HTTP {response.status_code} on {method} {path}"
+            logger.error(
+                "woo_auth_or_waf_circuit_breaker_tripped",
+                method=method,
+                path=path,
+                status_code=response.status_code,
+            )
+            raise WooAuthOrWafError(
+                f"WooCommerce HTTP {response.status_code} on {method} {path}: {preview}"
+            )
         if response.status_code >= 400:
             raise WooAPIError(f"WooCommerce HTTP {response.status_code} on {method} {path}: {response.text[:500]}")
         data = response.json() if response.content else None
@@ -179,7 +200,7 @@ class WooCommerceClient:
             page += 1
 
         if variable_parents:
-            sem = asyncio.Semaphore(6)
+            sem = asyncio.Semaphore(self.settings.woo_concurrency)
 
             async def _fetch_vars(
                 pid: int, psku: str, pmeta: dict[str, Any]
