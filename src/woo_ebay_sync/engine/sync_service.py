@@ -61,6 +61,54 @@ class SyncService:
         self.ebay = ebay
         self._lock = asyncio.Lock()
 
+    def _log_audit_change(
+        self,
+        *,
+        idempotency_key: str,
+        source: str,
+        event_type: str,
+        store: str,
+        action: str,
+        sku: str | None = None,
+        delta: int | None = None,
+        before_qty: int | None = None,
+        after_qty: int | None = None,
+        status: str = "applied",
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        """Emit both a structured Cloud/console audit log and a persistent state-store event."""
+        audit_details = {
+            "store": store,
+            "action": action,
+            **(details or {}),
+        }
+        logger.info(
+            "audit_change",
+            store=store,
+            action=action,
+            event_type=event_type,
+            source=source,
+            sku=sku,
+            before_qty=before_qty,
+            after_qty=after_qty,
+            delta=delta,
+            status=status,
+            details=audit_details,
+        )
+        self.store.record_event(
+            SyncEventRecord(
+                idempotency_key=idempotency_key,
+                source=source,
+                event_type=event_type,
+                sku=sku,
+                delta=delta,
+                before_qty=before_qty,
+                after_qty=after_qty,
+                status=status,
+                details=audit_details,
+            )
+        )
+
     # ------------------------------------------------------------------
     # Full / Scheduled Sync
     # ------------------------------------------------------------------
@@ -373,19 +421,23 @@ class SyncService:
                             last_pushed_to_woo_at=now,
                         )
                     )
-                    self.store.record_event(
-                        SyncEventRecord(
-                            idempotency_key=f"catalog:create:simple:{listing.ebay_item_id}:{listing.sku}",
-                            source="ebay",
-                            event_type="woo_product_created",
-                            sku=listing.sku,
-                            after_qty=listing.quantity,
-                            details={
-                                "woo_product_id": woo_id,
-                                "ebay_item_id": listing.ebay_item_id,
-                                "status": new_woo.status,
-                            },
-                        )
+                    self._log_audit_change(
+                        idempotency_key=f"catalog:create:simple:{listing.ebay_item_id}:{listing.sku}",
+                        source="ebay",
+                        event_type="woo_product_created",
+                        store="woocommerce",
+                        action="create_simple_product",
+                        sku=listing.sku,
+                        after_qty=listing.quantity,
+                        details={
+                            "run_id": summary.run_id,
+                            "woo_product_id": woo_id,
+                            "ebay_item_id": listing.ebay_item_id,
+                            "title": listing.title,
+                            "price": f"{listing.price:.2f}",
+                            "status": new_woo.status,
+                            "price_changed_on_ebay": False,
+                        },
                     )
                     summary.products_created_in_woo += 1
                     continue
@@ -534,18 +586,23 @@ class SyncService:
                         )
                         summary.variations_created_in_woo += 1
 
-                    self.store.record_event(
-                        SyncEventRecord(
-                            idempotency_key=f"catalog:create:variable:{listing.ebay_item_id}",
-                            source="ebay",
-                            event_type="woo_variable_product_created",
-                            sku=listing.sku,
-                            details={
-                                "woo_product_id": parent_id,
-                                "ebay_item_id": listing.ebay_item_id,
-                                "variations_created": len(created_vars),
-                            },
-                        )
+                    self._log_audit_change(
+                        idempotency_key=f"catalog:create:variable:{listing.ebay_item_id}",
+                        source="ebay",
+                        event_type="woo_variable_product_created",
+                        store="woocommerce",
+                        action="create_variable_product",
+                        sku=listing.sku,
+                        details={
+                            "run_id": summary.run_id,
+                            "woo_product_id": parent_id,
+                            "ebay_item_id": listing.ebay_item_id,
+                            "title": listing.title,
+                            "status": new_parent.status,
+                            "variations_created": len(created_vars),
+                            "variation_ids": [v.get("id") for v in created_vars if v.get("id")],
+                            "price_changed_on_ebay": False,
+                        },
                     )
                 else:
                     # Parent exists — check for any missing child variations
@@ -618,6 +675,27 @@ class SyncService:
                             )
                         )
                         summary.variations_created_in_woo += 1
+                    if created_vars:
+                        self._log_audit_change(
+                            idempotency_key=(
+                                f"catalog:add_vars:{summary.run_id}:{existing_parent.woo_product_id}:{listing.ebay_item_id}"
+                            ),
+                            source="ebay",
+                            event_type="woo_variations_added",
+                            store="woocommerce",
+                            action="add_missing_variations",
+                            sku=listing.sku,
+                            details={
+                                "run_id": summary.run_id,
+                                "woo_product_id": existing_parent.woo_product_id,
+                                "ebay_item_id": listing.ebay_item_id,
+                                "title": listing.title,
+                                "variations_added": len(created_vars),
+                                "variation_skus": [v.get("sku") for v in created_vars if v.get("sku")],
+                                "variation_ids": [v.get("id") for v in created_vars if v.get("id")],
+                                "price_changed_on_ebay": False,
+                            },
+                        )
             except Exception as exc:
                 msg = f"Catalog sync failed for eBay item {listing.ebay_item_id} ({listing.sku}): {exc}"
                 logger.error("catalog_sync_item_error", ebay_item_id=listing.ebay_item_id, error=str(exc))
@@ -830,21 +908,34 @@ class SyncService:
                 )
 
                 if decision.update_woo or decision.update_ebay or decision.conflict:
-                    self.store.record_event(
-                        SyncEventRecord(
-                            idempotency_key=f"reconcile:{summary.run_id}:{sku}",
-                            source="reconciler",
-                            event_type="inventory_conflict" if decision.conflict else "inventory_reconciled",
-                            sku=sku,
-                            delta=(
-                                decision.target_qty - baseline
-                                if baseline is not None
-                                else None
-                            ),
-                            before_qty=baseline,
-                            after_qty=decision.target_qty,
-                            details=decision.model_dump(),
-                        )
+                    stores_touched = []
+                    if decision.update_woo:
+                        stores_touched.append("woocommerce")
+                    if decision.update_ebay and not self.settings.ebay_read_only and not ebay_oos_blocked:
+                        stores_touched.append("ebay")
+                    self._log_audit_change(
+                        idempotency_key=f"reconcile:{summary.run_id}:{sku}",
+                        source="reconciler",
+                        event_type="inventory_conflict" if decision.conflict else "inventory_reconciled",
+                        store="+".join(stores_touched) or "none",
+                        action="reconcile_inventory",
+                        sku=sku,
+                        delta=(
+                            decision.target_qty - baseline
+                            if baseline is not None
+                            else None
+                        ),
+                        before_qty=baseline,
+                        after_qty=final_synced_qty,
+                        status="conflict" if decision.conflict else "applied",
+                        details={
+                            **decision.model_dump(),
+                            "run_id": summary.run_id,
+                            "woo_product_id": woo_match.woo_product_id,
+                            "woo_variation_id": woo_match.woo_variation_id,
+                            "ebay_item_id": ebay_item_id,
+                            "price_changed": False,
+                        },
                     )
             except Exception as exc:
                 msg = f"Inventory sync failed for SKU {sku}: {exc}"
@@ -1003,17 +1094,29 @@ class SyncService:
         )
 
         if decision.update_woo or decision.update_ebay or decision.conflict:
-            self.store.record_event(
-                SyncEventRecord(
-                    idempotency_key=f"targeted:{source}:{sku}:{now.isoformat()}",
-                    source=source,
-                    event_type="targeted_sku_conflict" if decision.conflict else "targeted_sku_synced",
-                    sku=sku,
-                    delta=decision.target_qty - baseline if baseline is not None else None,
-                    before_qty=baseline,
-                    after_qty=decision.target_qty,
-                    details=decision.model_dump(),
-                )
+            stores_touched = []
+            if decision.update_woo:
+                stores_touched.append("woocommerce")
+            if decision.update_ebay and not self.settings.ebay_read_only and not ebay_oos_blocked:
+                stores_touched.append("ebay")
+            self._log_audit_change(
+                idempotency_key=f"targeted:{source}:{sku}:{now.isoformat()}",
+                source=source,
+                event_type="targeted_sku_conflict" if decision.conflict else "targeted_sku_synced",
+                store="+".join(stores_touched) or "none",
+                action="targeted_sku_sync",
+                sku=sku,
+                delta=decision.target_qty - baseline if baseline is not None else None,
+                before_qty=baseline,
+                after_qty=final_qty,
+                status="conflict" if decision.conflict else "applied",
+                details={
+                    **decision.model_dump(),
+                    "woo_product_id": woo_item.woo_product_id,
+                    "woo_variation_id": woo_item.woo_variation_id,
+                    "ebay_item_id": final_ebay_item_id,
+                    "price_changed": False,
+                },
             )
 
         return {
@@ -1138,13 +1241,18 @@ class SyncService:
                 )
 
             if not effective_dry_run:
-                self.store.record_event(
-                    SyncEventRecord(
-                        idempotency_key=idempotency_key,
-                        source="woo_webhook",
-                        event_type=f"woo_order_{action_bucket}",
-                        details={"order_id": order_id, "order_status": status, "items": applied},
-                    )
+                self._log_audit_change(
+                    idempotency_key=idempotency_key,
+                    source="woo_webhook",
+                    event_type=f"woo_order_{action_bucket}",
+                    store="ebay",
+                    action=f"woo_order_{action_bucket}",
+                    details={
+                        "order_id": order_id,
+                        "order_status": status,
+                        "items": applied,
+                        "price_changed": False,
+                    },
                 )
 
             return {"status": "processed", "idempotency_key": idempotency_key, "items": applied}
@@ -1231,16 +1339,22 @@ class SyncService:
                 mapping.last_synced_at = now
                 mapping.last_pushed_to_ebay_at = now
                 self.store.upsert_mapping(mapping)
-                self.store.record_event(
-                    SyncEventRecord(
-                        idempotency_key=f"woo:product:{mapping.sku}:{now.isoformat()}",
-                        source="woo_webhook",
-                        event_type="woo_manual_stock_update",
-                        sku=mapping.sku,
-                        delta=delta,
-                        before_qty=before_qty,
-                        after_qty=new_qty,
-                    )
+                self._log_audit_change(
+                    idempotency_key=f"woo:product:{mapping.sku}:{now.isoformat()}",
+                    source="woo_webhook",
+                    event_type="woo_manual_stock_update",
+                    store="ebay",
+                    action="update_ebay_stock",
+                    sku=mapping.sku,
+                    delta=delta,
+                    before_qty=before_qty,
+                    after_qty=new_qty,
+                    details={
+                        "woo_product_id": mapping.woo_product_id,
+                        "woo_variation_id": mapping.woo_variation_id,
+                        "ebay_item_id": mapping.ebay_item_id,
+                        "price_changed": False,
+                    },
                 )
 
             return {
@@ -1325,13 +1439,17 @@ class SyncService:
                 )
 
             if not effective_dry_run:
-                self.store.record_event(
-                    SyncEventRecord(
-                        idempotency_key=idempotency_key,
-                        source="ebay_notification",
-                        event_type="ebay_order_deduct",
-                        details={"event_id": event_id, "items": applied},
-                    )
+                self._log_audit_change(
+                    idempotency_key=idempotency_key,
+                    source="ebay_notification",
+                    event_type="ebay_order_deduct",
+                    store="woocommerce",
+                    action="deduct_woo_stock",
+                    details={
+                        "event_id": event_id,
+                        "items": applied,
+                        "price_changed": False,
+                    },
                 )
 
             return {"status": "processed", "idempotency_key": idempotency_key, "items": applied}

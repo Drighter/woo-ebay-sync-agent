@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import csv
 import json
 from pathlib import Path
 from typing import Annotated, Literal
@@ -203,11 +204,85 @@ def status(
         "state_backend": settings.state_backend,
         "database_path": str(settings.database_path) if settings.state_backend == "sqlite" else None,
         "dry_run_default": settings.dry_run,
+        "ebay_read_only": settings.ebay_read_only,
+        "enable_catalog_sync": settings.enable_catalog_sync,
+        "enable_inventory_sync": settings.enable_inventory_sync,
         "mapped_skus": store.count_mappings(),
         "latest_run": store.get_latest_sync_run(),
         "recent_events": store.list_recent_events(limit=limit),
     }
     typer.echo(json.dumps(payload, indent=2, default=str))
+
+
+@app.command("audit-log")
+def audit_log(
+    limit: int = typer.Option(100, help="Maximum number of change records to display/export"),
+    include_held: bool = typer.Option(False, help="Include held duplicate guard notices"),
+    event_type: str | None = typer.Option(None, help="Filter by exact event_type"),
+    out: Annotated[
+        Path | None,
+        typer.Option("--out", help="Optional CSV file path to export changes"),
+    ] = None,
+) -> None:
+    """Inspect or export the persistent audit log of all changes made by the agent."""
+    settings = Settings()
+    store = create_state_store(settings)
+    raw_events = store.list_recent_events(limit=max(limit * 3, 200))
+    events: list[dict[str, object]] = []
+    for ev in raw_events:
+        ev_type = str(ev.get("event_type") or "")
+        if not include_held and ev_type == "potential_duplicate_held":
+            continue
+        if event_type and ev_type != event_type:
+            continue
+        events.append(ev)
+        if len(events) >= limit:
+            break
+
+    if out is not None:
+        fieldnames = [
+            "created_at",
+            "event_type",
+            "source",
+            "store",
+            "action",
+            "sku",
+            "before_qty",
+            "after_qty",
+            "delta",
+            "status",
+            "woo_product_id",
+            "woo_variation_id",
+            "ebay_item_id",
+            "details_json",
+        ]
+        with out.open("w", encoding="utf-8-sig", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer.writeheader()
+            for ev in events:
+                details = ev.get("details") if isinstance(ev.get("details"), dict) else {}
+                writer.writerow(
+                    {
+                        "created_at": ev.get("created_at") or "",
+                        "event_type": ev.get("event_type") or "",
+                        "source": ev.get("source") or "",
+                        "store": details.get("store") or "",
+                        "action": details.get("action") or "",
+                        "sku": ev.get("sku") or "",
+                        "before_qty": ev.get("before_qty") if ev.get("before_qty") is not None else "",
+                        "after_qty": ev.get("after_qty") if ev.get("after_qty") is not None else "",
+                        "delta": ev.get("delta") if ev.get("delta") is not None else "",
+                        "status": ev.get("status") or "",
+                        "woo_product_id": details.get("woo_product_id") or "",
+                        "woo_variation_id": details.get("woo_variation_id") or "",
+                        "ebay_item_id": details.get("ebay_item_id") or "",
+                        "details_json": json.dumps(details, default=str),
+                    }
+                )
+        typer.secho(f"Exported {len(events)} audit events to {out}", fg=typer.colors.GREEN)
+        return
+
+    typer.echo(json.dumps({"count": len(events), "events": events}, indent=2, default=str))
 
 
 @app.command("ebay-auth")

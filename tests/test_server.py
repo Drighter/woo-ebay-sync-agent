@@ -161,3 +161,17 @@ async def test_health_status_auth_and_webhooks(tmp_path: Path) -> None:
             assert resp.json()["status"] == "processed"
             # 8 - 3 = 5
             assert woo.stock_updates[-1] == (12, None, 5)
+
+            # Audit log endpoint requires X-API-Key and returns persistent change records
+            resp = await client.get("/audit")
+            assert resp.status_code == 401
+
+            resp = await client.get("/audit", headers={"X-API-Key": "top-secret-key"})
+            assert resp.status_code == 200
+            audit_data = resp.json()
+            assert audit_data["count"] >= 2
+            event_types = [e["event_type"] for e in audit_data["events"]]
+            assert "woo_order_deduct" in event_types
+            assert "ebay_order_deduct" in event_types
+            for ev in audit_data["events"]:
+                assert ev["details"]["store"] in ("woocommerce", "ebay", "woocommerce+ebay", "none")

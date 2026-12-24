@@ -13,7 +13,7 @@ import structlog
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from woo_ebay_sync.config import Settings
-from woo_ebay_sync.models import ProductKind, WooProduct
+from woo_ebay_sync.models import ProductKind, SyncEventRecord, WooProduct
 from woo_ebay_sync.state_store import StateStoreProtocol
 
 logger = structlog.get_logger(__name__)
@@ -359,9 +359,12 @@ class WooCommerceClient:
         data, _ = await self._request("PUT", path, json_body=payload)
         logger.info(
             "woo_stock_updated",
+            store="woocommerce",
+            action="update_stock",
             woo_product_id=product_id,
             woo_variation_id=variation_id,
             quantity=safe_qty,
+            price_changed=False,
         )
         return data
 
@@ -370,8 +373,12 @@ class WooCommerceClient:
         data, _ = await self._request("POST", "/products", json_body=payload)
         logger.info(
             "woo_product_created",
+            store="woocommerce",
+            action="create_product",
             woo_product_id=data.get("id"),
             sku=data.get("sku"),
+            name=data.get("name"),
+            regular_price=data.get("regular_price"),
             status=data.get("status"),
             product_type=data.get("type"),
         )
@@ -396,8 +403,11 @@ class WooCommerceClient:
             created.extend(data.get("create") or [])
         logger.info(
             "woo_variations_created",
+            store="woocommerce",
+            action="create_variations",
             woo_product_id=product_id,
             count=len(created),
+            variation_ids=[v.get("id") for v in created if v.get("id")],
         )
         return created
 
@@ -438,5 +448,24 @@ class WooCommerceClient:
         )
         cat_id = int(created["id"])
         store.set_cached_category_id(clean_name, cat_id)
-        logger.info("woo_category_created", name=clean_name, category_id=cat_id)
+        logger.info(
+            "woo_category_created",
+            store="woocommerce",
+            action="create_category",
+            name=clean_name,
+            category_id=cat_id,
+        )
+        store.record_event(
+            SyncEventRecord(
+                idempotency_key=f"catalog:create:category:{cat_id}:{clean_name.lower()}",
+                source="catalog_sync",
+                event_type="woo_category_created",
+                details={
+                    "store": "woocommerce",
+                    "action": "create_category",
+                    "category_id": cat_id,
+                    "name": clean_name,
+                },
+            )
+        )
         return cat_id

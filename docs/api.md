@@ -10,7 +10,7 @@ Base URL (production example): `https://sync.example.com`
 | Endpoint Group | Mechanism | Header / Parameter |
 | --- | --- | --- |
 | `GET /health` | Public (unauthenticated) | — |
-| `GET /status`, `POST /sync/trigger`, `POST /sync/sku` | Shared API Key (`ADMIN_API_KEY`) | `X-API-Key: <ADMIN_API_KEY>` |
+| `GET /status`, `GET /audit`, `POST /sync/trigger`, `POST /sync/sku` | Shared API Key (`ADMIN_API_KEY`) | `X-API-Key: <ADMIN_API_KEY>` |
 | `POST /webhooks/woocommerce/*` | WooCommerce Base64 HMAC-SHA256 (`WOO_WEBHOOK_SECRET`) | `X-WC-Webhook-Signature` |
 | `GET /webhooks/ebay/notifications` | eBay SHA-256 Challenge Hash (`EBAY_VERIFICATION_TOKEN` + `EBAY_NOTIFICATION_ENDPOINT`) | Query `?challenge_code=...` |
 | `POST /webhooks/ebay/notifications` | eBay Commerce Notification / Trading Platform Notification | JSON or `text/xml` |
@@ -34,6 +34,13 @@ Liveness and readiness probe for Docker / Cloud Run.
 Returns current mapping count, latest sync run report, and the 20 most recent audit events.
 
 - **Headers:** `X-API-Key: <ADMIN_API_KEY>`
+- **Errors:** `401 Unauthorized` when `X-API-Key` is missing or invalid.
+
+### `GET /audit`
+Returns the persistent audit trail of every change applied by the sync agent (created products, added variations, created categories, stock updates, and conflicts). Non-mutating `potential_duplicate_held` notices are excluded by default unless `include_held=true` is passed.
+
+- **Headers:** `X-API-Key: <ADMIN_API_KEY>`
+- **Query Parameters:** `limit` (`1–500`, default `100`), `event_type` (optional), `include_held` (default `false`)
 - **Errors:** `401 Unauthorized` when `X-API-Key` is missing or invalid.
 
 ### `POST /sync/trigger`

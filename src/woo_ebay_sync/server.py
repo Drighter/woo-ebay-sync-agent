@@ -215,9 +215,39 @@ def create_app(
         _require_admin_key(app.state.settings, x_api_key)
         return {
             "dry_run": app.state.settings.dry_run,
+            "ebay_read_only": app.state.settings.ebay_read_only,
+            "enable_catalog_sync": app.state.settings.enable_catalog_sync,
+            "enable_inventory_sync": app.state.settings.enable_inventory_sync,
             "mapped_skus": app.state.store.count_mappings(),
             "latest_run": app.state.store.get_latest_sync_run(),
             "recent_events": app.state.store.list_recent_events(limit=20),
+        }
+
+    @app.get("/audit")
+    async def get_audit_log(
+        limit: int = Query(default=100, ge=1, le=500),
+        event_type: str | None = Query(default=None),
+        include_held: bool = Query(default=False),
+        x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+    ) -> dict[str, Any]:
+        """Return persistent audit trail of changes made by the sync agent."""
+        _require_admin_key(app.state.settings, x_api_key)
+        raw_events = app.state.store.list_recent_events(limit=max(limit * 3, 200))
+        filtered: list[dict[str, Any]] = []
+        for ev in raw_events:
+            ev_type = str(ev.get("event_type") or "")
+            if not include_held and ev_type == "potential_duplicate_held":
+                continue
+            if event_type and ev_type != event_type:
+                continue
+            filtered.append(ev)
+            if len(filtered) >= limit:
+                break
+        return {
+            "count": len(filtered),
+            "dry_run": app.state.settings.dry_run,
+            "ebay_read_only": app.state.settings.ebay_read_only,
+            "events": filtered,
         }
 
     @app.post("/sync/trigger")
