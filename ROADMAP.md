@@ -31,10 +31,10 @@ Provide a reliable, open-source, **$0/month free-tier** Python synchronization a
 - [x] Three-way bidirectional delta inventory reconciliation engine (`compute_inventory_decision`) supporting `min | max | ebay | woo` initial conflict strategies, concurrent-sales delta combination, restock conflict detection, and webhook echo suppression
 - [x] Size-aware Duplicate Guard (`engine/dedup.py`) holding likely duplicate eBay listings while keeping explicit size qualifiers (`XS`, `SMALL`, `MEDIUM`, `LARGE`, `XL`) separate
 - [x] SKU-less CSV Mapping Importer (`engine/mapping_import.py`, `woo-ebay-sync import-mappings`) supporting 1:1 links between individual WooCommerce variations and standalone simple eBay listings
-- [x] Missing product creator translating both simple and multi-variation eBay listings into WooCommerce `draft` products with images, prices, descriptions, categories, `_ebay_item_id` / `_ebay_sku` meta, and configurable per-run batch capping (`MAX_PRODUCTS_CREATED_PER_RUN`) for safe initial backfills
+- [x] Missing product creator translating both simple and multi-variation eBay listings into WooCommerce `draft` products with images, prices, descriptions, categories, `_ebay_item_id` / `_ebay_sku` meta, `(ebay_item_id, sku)` variation-collision isolation, configurable per-run batch capping (`MAX_PRODUCTS_CREATED_PER_RUN`), and optional `EBAY_READ_ONLY=true` hard lock for catalog-only imports
 - [x] FastAPI webhook & operations server (`/webhooks/woocommerce/order`, `/webhooks/woocommerce/product`, `/webhooks/ebay/notifications`, `/health`, `/status`, `/sync/trigger`, `/sync/sku`) + toggleable in-process scheduler (`ENABLE_SCHEDULER=false` for Cloud Run scale-to-zero)
 - [x] Full CLI (`woo-ebay-sync serve`, `sync`, `sync-sku`, `import-mappings`, `ebay-auth`, `status`, `verify-config`, `init-db`)
-- [x] Automated test suite (`32` pytest unit & integration tests, Ruff static analysis, GitHub Actions CI)
+- [x] Automated test suite (`34` pytest unit & integration tests, Ruff static analysis, GitHub Actions CI)
 - [x] Slim Docker / Cloud Run packaging (`Dockerfile` with optional `INSTALL_EXTRAS=gcp`, `.dockerignore`, `docker-compose.yml`)
 - [x] Complete documentation suite (`README.md`, `docs/architecture.md`, `docs/api.md`, `docs/database.md`, `docs/deployment.md`, `docs/testing.md`, `SECURITY.md`, `CONTRIBUTING.md`)
 

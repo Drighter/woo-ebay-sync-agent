@@ -751,6 +751,15 @@ class EbayClient:
         is_variation: bool = False,
     ) -> None:
         """Update available stock quantity on eBay using the listing's owning API."""
+        if self.settings.ebay_read_only:
+            logger.warning(
+                "ebay_write_blocked_read_only",
+                ebay_item_id=ebay_item_id,
+                sku=sku,
+                quantity=quantity,
+            )
+            return
+
         safe_qty = max(0, int(quantity))
 
         if api_source == EbayApiSource.INVENTORY:

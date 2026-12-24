@@ -184,19 +184,23 @@ class SyncService:
         woo_by_ebay_id: dict[str, WooProduct],
         woo_by_id: dict[tuple[int, int | None], WooProduct],
     ) -> WooProduct | None:
-        # 1. Explicit persisted mapping takes highest precedence (supports SKU-less & variation links)
-        existing_map = self.store.get_mapping_by_ebay_item(
-            listing.ebay_item_id, listing.sku
-        ) or self.store.get_mapping_by_sku(listing.sku)
+        # 1. Explicit persisted mapping takes highest precedence (scoped to this ebay_item_id)
+        existing_map = self.store.get_mapping_by_ebay_item(listing.ebay_item_id, listing.sku)
+        if existing_map is None:
+            candidate_map = self.store.get_mapping_by_sku(listing.sku)
+            if candidate_map and candidate_map.ebay_item_id == listing.ebay_item_id:
+                existing_map = candidate_map
         if existing_map:
             mapped_item = woo_by_id.get((existing_map.woo_product_id, existing_map.woo_variation_id))
             if mapped_item is not None:
                 return mapped_item
 
-        # 2. Exact SKU match
+        # 2. Exact SKU match (never hijack a product already linked to a different eBay listing)
         if not listing.sku_was_generated and _norm_sku(listing.sku) in woo_by_sku:
             candidate = woo_by_sku[_norm_sku(listing.sku)]
-            if candidate.product_type != ProductKind.VARIABLE:
+            if candidate.product_type != ProductKind.VARIABLE and (
+                not candidate.ebay_item_id or candidate.ebay_item_id == listing.ebay_item_id
+            ):
                 return candidate
 
         # 3. WooCommerce `_ebay_item_id` custom meta
@@ -212,19 +216,25 @@ class SyncService:
         woo_by_ebay_id: dict[str, WooProduct],
         woo_by_id: dict[tuple[int, int | None], WooProduct],
     ) -> WooProduct | None:
-        existing_map = self.store.get_mapping_by_ebay_item(
-            ebay_item_id, var_sku
-        ) or self.store.get_mapping_by_sku(var_sku)
+        existing_map = self.store.get_mapping_by_ebay_item(ebay_item_id, var_sku)
+        if existing_map is None:
+            candidate_map = self.store.get_mapping_by_sku(var_sku)
+            if candidate_map and candidate_map.ebay_item_id == ebay_item_id:
+                existing_map = candidate_map
         if existing_map:
             mapped_item = woo_by_id.get((existing_map.woo_product_id, existing_map.woo_variation_id))
             if mapped_item is not None:
                 return mapped_item
 
-        if not var_sku.startswith("EBAY-") and _norm_sku(var_sku) in woo_by_sku:
-            return woo_by_sku[_norm_sku(var_sku)]
         composite = f"{ebay_item_id}:{_norm_sku(var_sku)}"
         if composite in woo_by_ebay_id:
             return woo_by_ebay_id[composite]
+
+        # Never match generic variation SKUs (e.g. "1 Pound", "sku-auc-1") belonging to another eBay item
+        if not var_sku.startswith("EBAY-") and _norm_sku(var_sku) in woo_by_sku:
+            candidate = woo_by_sku[_norm_sku(var_sku)]
+            if not candidate.ebay_item_id or candidate.ebay_item_id == ebay_item_id:
+                return candidate
         return None
 
     async def _resolve_categories(
@@ -386,12 +396,16 @@ class SyncService:
                     or woo_parents_by_ebay_id.get(f"sku:{_norm_sku(listing.sku)}")
                 )
                 if existing_parent is None:
-                    # Also check if any variation already exists in WooCommerce -> find its parent ID
+                    # Check if any variation already exists in WooCommerce -> find its parent ID,
+                    # but NEVER hijack a Woo parent linked to a different eBay listing.
                     for var in listing.variations:
                         v_match = self._find_woo_match_for_variation(
                             listing.ebay_item_id, var.sku, woo_by_sku, woo_by_ebay_id, woo_by_id
                         )
                         if v_match is not None:
+                            parent_obj = woo_by_id.get((v_match.woo_product_id, None))
+                            if parent_obj and parent_obj.ebay_item_id and parent_obj.ebay_item_id != listing.ebay_item_id:
+                                continue
                             existing_parent = WooProduct(
                                 woo_product_id=v_match.woo_product_id,
                                 sku=listing.sku,
@@ -686,9 +700,11 @@ class SyncService:
             if woo_match is None:
                 continue
             try:
-                existing_mapping = self.store.get_mapping_by_sku(sku) or self.store.get_mapping_by_ebay_item(
-                    ebay_item_id, sku
-                )
+                existing_mapping = self.store.get_mapping_by_ebay_item(ebay_item_id, sku)
+                if existing_mapping is None:
+                    cand_map = self.store.get_mapping_by_sku(sku)
+                    if cand_map and cand_map.ebay_item_id == ebay_item_id:
+                        existing_mapping = cand_map
                 baseline = existing_mapping.last_synced_qty if existing_mapping else None
 
                 decision = compute_inventory_decision(
@@ -747,7 +763,7 @@ class SyncService:
                     summary.woo_stock_updates += 1
 
                 ebay_oos_blocked = False
-                if decision.update_ebay:
+                if decision.update_ebay and not self.settings.ebay_read_only:
                     try:
                         await self.ebay.update_inventory(
                             ebay_item_id=ebay_item_id,
@@ -931,7 +947,7 @@ class SyncService:
             pushed_woo_at = now
 
         ebay_oos_blocked = False
-        if decision.update_ebay:
+        if decision.update_ebay and not self.settings.ebay_read_only:
             try:
                 await self.ebay.update_inventory(
                     ebay_item_id=final_ebay_item_id,
@@ -1016,6 +1032,8 @@ class SyncService:
         dry_run: bool | None = None,
     ) -> dict[str, Any]:
         """Process a WooCommerce order webhook via targeted SKU sync (no full catalog scan)."""
+        if not self.settings.enable_inventory_sync or self.settings.ebay_read_only:
+            return {"status": "ignored", "reason": "ebay_writes_disabled"}
         effective_dry_run = self.settings.dry_run if dry_run is None else dry_run
         order_id = payload.get("id")
         status = str(payload.get("status") or "").lower()
@@ -1138,6 +1156,8 @@ class SyncService:
         dry_run: bool | None = None,
     ) -> dict[str, Any]:
         """Process a WooCommerce product/variation update webhook with echo suppression."""
+        if not self.settings.enable_inventory_sync or self.settings.ebay_read_only:
+            return {"status": "ignored", "reason": "ebay_writes_disabled"}
         effective_dry_run = self.settings.dry_run if dry_run is None else dry_run
         sku = str(payload.get("sku") or "").strip()
         product_id = payload.get("id")
@@ -1239,6 +1259,8 @@ class SyncService:
         dry_run: bool | None = None,
     ) -> dict[str, Any]:
         """Apply an eBay order/sale notification delta directly to WooCommerce."""
+        if not self.settings.enable_inventory_sync:
+            return {"status": "ignored", "reason": "inventory_sync_disabled"}
         effective_dry_run = self.settings.dry_run if dry_run is None else dry_run
         idempotency_key = f"ebay:order:{event_id}"
 

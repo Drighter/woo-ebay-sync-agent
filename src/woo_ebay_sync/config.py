@@ -52,6 +52,10 @@ class Settings(BaseSettings):
     echo_suppression_seconds: int = Field(default=30, ge=0, le=600)
     enable_catalog_sync: bool = Field(default=True)
     enable_inventory_sync: bool = Field(default=True)
+    ebay_read_only: bool = Field(
+        default=False,
+        description="Hard safety lock: block ALL write calls to eBay APIs (use with ENABLE_INVENTORY_SYNC=false for catalog-only eBay -> WooCommerce imports)",
+    )
     enable_duplicate_guard: bool = Field(
         default=True,
         description="Hold likely duplicate eBay listings for review instead of creating duplicate Woo drafts",

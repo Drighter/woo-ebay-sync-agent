@@ -529,3 +529,131 @@ async def test_reconcile_handles_ebay_oos_control_as_conflict_without_failing_ru
     assert mapping is not None
     assert mapping.last_ebay_qty == 2
     assert mapping.last_synced_qty == 2
+
+
+@pytest.mark.asyncio
+async def test_ebay_read_only_and_catalog_only_mode_makes_zero_ebay_writes(
+    tmp_path: Path,
+) -> None:
+    settings = Settings(
+        dry_run=False,
+        enable_catalog_sync=True,
+        enable_inventory_sync=False,
+        ebay_read_only=True,
+        enable_duplicate_guard=False,
+        database_path=tmp_path / "ro.db",
+    )
+    store = StateStore(settings.database_path)
+    woo = FakeWooClient([])
+    ebay = FakeEbayClient(
+        [
+            EbayListing(
+                ebay_item_id="EB-RO-1",
+                sku="KP-RO-1",
+                title="Catalog Only Treat",
+                price=Decimal("14.95"),
+                quantity=10,
+            )
+        ]
+    )
+    service = SyncService(settings, store, woo, ebay)  # type: ignore[arg-type]
+
+    summary = await service.run_sync(mode="full", dry_run=False)
+    assert summary.status == "completed"
+    assert summary.products_created_in_woo == 1
+    assert summary.woo_stock_updates == 0
+    assert summary.ebay_stock_updates == 0
+    assert ebay.stock_updates == []
+    assert woo.created_products[0]["regular_price"] == "14.95"
+    assert woo.created_products[0]["status"] == "draft"
+
+    # Webhooks must be ignored cleanly without touching eBay or Woo stock
+    r_order = await service.handle_woo_order_webhook(
+        {"id": 5001, "status": "processing", "line_items": [{"sku": "KP-RO-1", "quantity": 1}]}
+    )
+    assert r_order["status"] == "ignored"
+    r_prod = await service.handle_woo_product_webhook(
+        {"id": 1000, "sku": "KP-RO-1", "stock_quantity": 2}
+    )
+    assert r_prod["status"] == "ignored"
+    r_ebay = await service.handle_ebay_order_notification(
+        event_id="EB-ORD-RO",
+        line_items=[{"ebay_item_id": "EB-RO-1", "sku": "KP-RO-1", "quantity": 1}],
+    )
+    assert r_ebay["status"] == "ignored"
+    assert ebay.stock_updates == []
+    assert woo.stock_updates == []
+
+
+@pytest.mark.asyncio
+async def test_generic_variation_skus_do_not_collide_across_different_ebay_items(
+    tmp_path: Path,
+) -> None:
+    settings = Settings(
+        dry_run=False,
+        enable_duplicate_guard=False,
+        database_path=tmp_path / "generic_sku.db",
+    )
+    store = StateStore(settings.database_path)
+    # Existing Woo variable product linked to eBay item EB-A with generic variation SKU "1 Pound"
+    woo = FakeWooClient(
+        [
+            WooProduct(
+                woo_product_id=101,
+                sku="EBAY-EB-A",
+                name="Product A",
+                product_type=ProductKind.VARIABLE,
+                ebay_item_id="EB-A",
+            ),
+            WooProduct(
+                woo_product_id=101,
+                woo_variation_id=1011,
+                sku="1 Pound",
+                name="Product A - 1 Pound",
+                product_type=ProductKind.VARIATION,
+                stock_quantity=10,
+                ebay_item_id="EB-A",
+                ebay_sku="1 Pound",
+            ),
+        ]
+    )
+    # Different eBay listing EB-B ALSO uses generic variation SKU "1 Pound" + another variation
+    ebay = FakeEbayClient(
+        [
+            EbayListing(
+                ebay_item_id="EB-B",
+                sku="EBAY-EB-B",
+                title="Completely Separate Product B",
+                price=Decimal("19.99"),
+                quantity=5,
+                variations=[
+                    EbayVariation(
+                        sku="1 Pound",
+                        ebay_item_id="EB-B",
+                        price=Decimal("19.99"),
+                        quantity=5,
+                        attributes={"Size": "1 Pound"},
+                    ),
+                    EbayVariation(
+                        sku="2 Pounds",
+                        ebay_item_id="EB-B",
+                        price=Decimal("34.99"),
+                        quantity=3,
+                        attributes={"Size": "2 Pounds"},
+                    ),
+                ],
+            )
+        ]
+    )
+    service = SyncService(settings, store, woo, ebay)  # type: ignore[arg-type]
+
+    summary = await service.run_sync(mode="full", dry_run=False)
+    assert summary.status == "completed"
+    # EB-B must be created as its OWN separate WooCommerce draft product, NOT attached to product 101!
+    assert summary.products_created_in_woo == 1
+    assert summary.variations_created_in_woo == 2
+    assert woo.created_products[0]["name"] == "Completely Separate Product B"
+    assert all(parent_id != 101 for parent_id, _ in woo.created_variations)
+    # And EB-B must NOT cross-update EB-A's Woo variation 1011
+    assert woo.stock_updates == []
+    assert ebay.stock_updates == []
