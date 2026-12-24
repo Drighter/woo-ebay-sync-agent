@@ -657,3 +657,44 @@ async def test_generic_variation_skus_do_not_collide_across_different_ebay_items
     # And EB-B must NOT cross-update EB-A's Woo variation 1011
     assert woo.stock_updates == []
     assert ebay.stock_updates == []
+
+
+@pytest.mark.asyncio
+async def test_previously_imported_item_trashed_by_owner_is_never_recreated(
+    tmp_path: Path,
+) -> None:
+    settings = Settings(
+        dry_run=False,
+        enable_catalog_sync=True,
+        enable_inventory_sync=False,
+        ebay_read_only=True,
+        enable_duplicate_guard=False,
+        database_path=tmp_path / "no_recreate.db",
+    )
+    store = StateStore(settings.database_path)
+    woo = FakeWooClient([])
+    ebay = FakeEbayClient(
+        [
+            EbayListing(
+                ebay_item_id="EB-TRAIN-1",
+                sku="EBAY-EB-TRAIN-1",
+                title="Vintage Model Train Car",
+                price=Decimal("49.90"),
+                quantity=1,
+            )
+        ]
+    )
+    service = SyncService(settings, store, woo, ebay)  # type: ignore[arg-type]
+
+    # Run 1 creates the draft once and records audit event
+    s1 = await service.run_sync(mode="catalog", dry_run=False)
+    assert s1.products_created_in_woo == 1
+
+    # Store owner trashes the draft (so Woo catalog no longer returns it)
+    woo.products.clear()
+
+    # Run 2 sees the prior creation audit event and skips it — never re-creates!
+    s2 = await service.run_sync(mode="catalog", dry_run=False)
+    assert s2.status == "completed"
+    assert s2.products_created_in_woo == 0
+    assert len(woo.created_products) == 1

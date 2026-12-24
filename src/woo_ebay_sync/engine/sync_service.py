@@ -328,6 +328,16 @@ class SyncService:
                     )
                     if matched is not None:
                         continue
+                    # Never re-import an eBay listing already created previously (e.g. if store owner trashed it)
+                    if self.store.has_event(
+                        f"catalog:create:simple:{listing.ebay_item_id}:{listing.sku}"
+                    ):
+                        logger.info(
+                            "catalog_skip_previously_created",
+                            ebay_item_id=listing.ebay_item_id,
+                            sku=listing.sku,
+                        )
+                        continue
 
                     if self.settings.enable_duplicate_guard:
                         dup = find_potential_duplicate(
@@ -468,6 +478,16 @@ class SyncService:
                             break
 
                 if existing_parent is None:
+                    # Never re-import a variable eBay listing already created previously (e.g. trashed by owner)
+                    if self.store.has_event(
+                        f"catalog:create:variable:{listing.ebay_item_id}"
+                    ):
+                        logger.info(
+                            "catalog_skip_previously_created",
+                            ebay_item_id=listing.ebay_item_id,
+                            sku=listing.sku,
+                        )
+                        continue
                     if self.settings.enable_duplicate_guard:
                         dup = find_potential_duplicate(
                             listing,
