@@ -72,7 +72,7 @@ gcloud run deploy woo-ebay-sync \
   --cpu-throttling \
   --timeout=900 \
   --allow-unauthenticated \
-  --set-env-vars="STATE_BACKEND=firestore,FIRESTORE_PROJECT_ID=$PROJECT_ID,ENABLE_SCHEDULER=false,WOO_STORE_URL=https://your-store.example.com,EBAY_API_MODE=hybrid,WOO_NEW_PRODUCT_STATUS=draft,ENABLE_DUPLICATE_GUARD=true,MAX_PRODUCTS_CREATED_PER_RUN=25,DRY_RUN=true" \
+  --set-env-vars="STATE_BACKEND=firestore,FIRESTORE_PROJECT_ID=$PROJECT_ID,ENABLE_SCHEDULER=false,WOO_STORE_URL=https://your-store.example.com,EBAY_API_MODE=hybrid,WOO_NEW_PRODUCT_STATUS=draft,ENABLE_CATALOG_SYNC=true,ENABLE_INVENTORY_SYNC=false,EBAY_READ_ONLY=true,ENABLE_DUPLICATE_GUARD=true,MAX_PRODUCTS_CREATED_PER_RUN=25,DRY_RUN=true" \
   --set-secrets="WOO_CONSUMER_KEY=woo-consumer-key:latest,WOO_CONSUMER_SECRET=woo-consumer-secret:latest,WOO_WEBHOOK_SECRET=woo-webhook-secret:latest,EBAY_CLIENT_SECRET=ebay-client-secret:latest,EBAY_REFRESH_TOKEN=ebay-refresh-token:latest,ADMIN_API_KEY=admin-api-key:latest"
 
 # 4. Create 1 free Cloud Scheduler job (every 45 minutes) for reconciliation only
