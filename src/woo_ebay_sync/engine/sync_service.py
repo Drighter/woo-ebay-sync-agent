@@ -529,6 +529,7 @@ class SyncService:
                         listing,
                         category_ids=category_ids,
                         status=self.settings.woo_new_product_status,
+                        used_skus=set(woo_by_sku.keys()),
                     )
 
                     if dry_run:
@@ -567,15 +568,19 @@ class SyncService:
                         _norm_sku(v.get("sku")): v for v in created_vars if v.get("sku")
                     }
                     for var in listing.variations:
-                        raw_var = created_by_sku.get(_norm_sku(var.sku))
+                        raw_var = (
+                            created_by_sku.get(_norm_sku(var.sku))
+                            or created_by_sku.get(_norm_sku(f"{var.ebay_item_id}-{var.sku}"))
+                        )
                         if not raw_var or not raw_var.get("id"):
                             continue
                         var_id = int(raw_var["id"])
+                        effective_woo_sku = str(raw_var.get("sku") or var.sku)
                         new_var = WooProduct(
                             woo_product_id=parent_id,
                             woo_variation_id=var_id,
                             parent_sku=listing.sku,
-                            sku=var.sku,
+                            sku=effective_woo_sku,
                             name=f"{listing.title} - {var.sku}",
                             product_type=ProductKind.VARIATION,
                             manage_stock=True,
@@ -584,12 +589,12 @@ class SyncService:
                             ebay_item_id=var.ebay_item_id,
                             ebay_sku=var.sku,
                         )
-                        woo_by_sku[_norm_sku(var.sku)] = new_var
+                        woo_by_sku[_norm_sku(effective_woo_sku)] = new_var
                         woo_by_ebay_id[f"{var.ebay_item_id}:{_norm_sku(var.sku)}"] = new_var
                         woo_by_id[(parent_id, var_id)] = new_var
                         self.store.upsert_mapping(
                             ProductMapping(
-                                sku=var.sku,
+                                sku=effective_woo_sku,
                                 woo_product_id=parent_id,
                                 woo_variation_id=var_id,
                                 ebay_item_id=var.ebay_item_id,
@@ -649,7 +654,17 @@ class SyncService:
                         )
                         continue
 
-                    var_payloads = [build_variation_payload(v) for v in missing_vars]
+                    taken_skus = set(woo_by_sku.keys())
+                    var_payloads = []
+                    for v in missing_vars:
+                        sku_override = (
+                            f"{v.ebay_item_id}-{v.sku}"
+                            if _norm_sku(v.sku) in taken_skus
+                            else None
+                        )
+                        effective_sku = sku_override or v.sku
+                        taken_skus.add(_norm_sku(effective_sku))
+                        var_payloads.append(build_variation_payload(v, sku_override=sku_override))
                     created_vars = await self.woo.batch_create_variations(
                         existing_parent.woo_product_id, var_payloads
                     )
@@ -657,15 +672,19 @@ class SyncService:
                         _norm_sku(v.get("sku")): v for v in created_vars if v.get("sku")
                     }
                     for var in missing_vars:
-                        raw_var = created_by_sku.get(_norm_sku(var.sku))
+                        raw_var = (
+                            created_by_sku.get(_norm_sku(var.sku))
+                            or created_by_sku.get(_norm_sku(f"{var.ebay_item_id}-{var.sku}"))
+                        )
                         if not raw_var or not raw_var.get("id"):
                             continue
                         var_id = int(raw_var["id"])
+                        effective_woo_sku = str(raw_var.get("sku") or var.sku)
                         new_var = WooProduct(
                             woo_product_id=existing_parent.woo_product_id,
                             woo_variation_id=var_id,
                             parent_sku=listing.sku,
-                            sku=var.sku,
+                            sku=effective_woo_sku,
                             name=f"{listing.title} - {var.sku}",
                             product_type=ProductKind.VARIATION,
                             manage_stock=True,
@@ -674,12 +693,12 @@ class SyncService:
                             ebay_item_id=var.ebay_item_id,
                             ebay_sku=var.sku,
                         )
-                        woo_by_sku[_norm_sku(var.sku)] = new_var
+                        woo_by_sku[_norm_sku(effective_woo_sku)] = new_var
                         woo_by_ebay_id[f"{var.ebay_item_id}:{_norm_sku(var.sku)}"] = new_var
                         woo_by_id[(existing_parent.woo_product_id, var_id)] = new_var
                         self.store.upsert_mapping(
                             ProductMapping(
-                                sku=var.sku,
+                                sku=effective_woo_sku,
                                 woo_product_id=existing_parent.woo_product_id,
                                 woo_variation_id=var_id,
                                 ebay_item_id=var.ebay_item_id,

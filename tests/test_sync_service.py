@@ -654,6 +654,10 @@ async def test_generic_variation_skus_do_not_collide_across_different_ebay_items
     assert summary.variations_created_in_woo == 2
     assert woo.created_products[0]["name"] == "Completely Separate Product B"
     assert all(parent_id != 101 for parent_id, _ in woo.created_variations)
+    # Colliding generic variation SKU "1 Pound" is automatically scoped as "EB-B-1 Pound"
+    created_var_skus = [vp["sku"] for _, batch in woo.created_variations for vp in batch]
+    assert "EB-B-1 Pound" in created_var_skus
+    assert "2 Pounds" in created_var_skus
     # And EB-B must NOT cross-update EB-A's Woo variation 1011
     assert woo.stock_updates == []
     assert ebay.stock_updates == []

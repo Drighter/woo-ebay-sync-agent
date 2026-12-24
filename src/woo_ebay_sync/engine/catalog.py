@@ -62,7 +62,11 @@ def build_simple_product_payload(
     return payload
 
 
-def build_variation_payload(variation: EbayVariation) -> dict[str, Any]:
+def build_variation_payload(
+    variation: EbayVariation,
+    *,
+    sku_override: str | None = None,
+) -> dict[str, Any]:
     """Build a single WooCommerce variation payload from an eBay variation."""
     meta: list[dict[str, Any]] = [
         {"key": "_ebay_item_id", "value": variation.ebay_item_id},
@@ -73,8 +77,9 @@ def build_variation_payload(variation: EbayVariation) -> dict[str, Any]:
     if variation.offer_id:
         meta.append({"key": "_ebay_offer_id", "value": variation.offer_id})
 
+    woo_sku = sku_override or variation.sku
     payload: dict[str, Any] = {
-        "sku": variation.sku,
+        "sku": woo_sku,
         "regular_price": f"{variation.price:.2f}",
         "manage_stock": True,
         "stock_quantity": max(0, variation.quantity),
@@ -95,6 +100,7 @@ def build_variable_product_payload(
     *,
     category_ids: list[int] | None = None,
     status: str = "draft",
+    used_skus: set[str] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Build WooCommerce variable parent + child variation payloads from an eBay listing."""
     attr_options: dict[str, list[str]] = {}
@@ -133,5 +139,15 @@ def build_variable_product_payload(
     if category_ids:
         parent_payload["categories"] = [{"id": cid} for cid in category_ids]
 
-    variation_payloads = [build_variation_payload(var) for var in listing.variations]
+    taken = {s.strip().lower() for s in (used_skus or set()) if s}
+    variation_payloads = []
+    for var in listing.variations:
+        sku_override = (
+            f"{var.ebay_item_id}-{var.sku}"
+            if var.sku.strip().lower() in taken
+            else None
+        )
+        effective_sku = sku_override or var.sku
+        taken.add(effective_sku.strip().lower())
+        variation_payloads.append(build_variation_payload(var, sku_override=sku_override))
     return parent_payload, variation_payloads
